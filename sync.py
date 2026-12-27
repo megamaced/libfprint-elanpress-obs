@@ -22,6 +22,7 @@ PACKAGE = "libfprint"
 UPSTREAM = "https://gitlab.freedesktop.org/libfprint/libfprint.git"
 MR_API = "https://gitlab.freedesktop.org/api/v4/projects/libfprint%2Flibfprint/merge_requests/654"
 MR_REF = "refs/merge-requests/654/head"
+MR_TARGET = "refs/heads/master"
 PATCH = "libfprint-elanpress-0c63.patch"
 MANIFEST = "backport.json"
 SERVICE_PREFIX = "_service:obs_scm:"
@@ -42,6 +43,20 @@ AUTOMATIC_PATHS = {
     "tests/test-elanpress-match.c",
     "tests/test-elanpress-sums.c",
 }
+DRIVER_HEADER = "libfprint/drivers/elanpress.h"
+# Device routing and match decisions, which always need a manual review.
+DECISIONS = re.compile(
+    rb"thresh|vend_id|id_table|FpIdEntry|[.](pid|vid)\b|driver_data|dev_class|"
+    rb"elanpress_devices|ElanpressDeviceConfig|FPI_MATCH_",
+    re.IGNORECASE,
+)
+HEADER_DEVICES = re.compile(rb"ELANPRESS_0C|0x0C[0-9A-F]{2}\b", re.IGNORECASE)
+# USB recordings and their test entries, which the backport leaves out.
+TEST_BUILD = "tests/meson.build"
+RECORDINGS = re.compile(
+    r"tests/(elanpress-recordings\.py|elanpress(-[a-z0-9-]+)?/(custom\.py|custom\.pcapng|device))"
+)
+RECORDING_ENTRY = re.compile(rb" +'elanpress(-[a-z0-9-]+)?': \{( 'timeout': [0-9]+ )?\},")
 
 
 class SyncError(Exception):
@@ -137,11 +152,94 @@ def mr_head():
     return git_sha(mr["sha"])
 
 
-def fetch_mr(repo, expected):
+def fetch_mr(repo, previous, expected):
+    """Fetch both MR versions and return the head of their target branch."""
     git("fetch", "--no-tags", UPSTREAM, MR_REF, cwd=repo)
     actual = git_sha(git("rev-parse", "FETCH_HEAD", cwd=repo).decode().strip())
     if actual != expected:
         raise SyncError("GitLab MR changed during fetch. Run the refresh again.")
+    git("fetch", "--no-tags", UPSTREAM, MR_TARGET, cwd=repo)
+    target = git_sha(git("rev-parse", "FETCH_HEAD", cwd=repo).decode().strip())
+    try:
+        # A rebase leaves the previous head unreachable from the new one.
+        git("fetch", "--no-tags", UPSTREAM, previous, cwd=repo)
+    except subprocess.CalledProcessError as error:
+        raise SyncError(f"GitLab no longer has {previous}. Review the new head {expected}.") from error
+    return target
+
+
+def merge_base(repo, target, head):
+    bases = git("merge-base", "--all", target, head, cwd=repo).decode().split()
+    if len(bases) != 1:
+        raise SyncError(f"MR head {head} has {len(bases)} merge bases with upstream. Review it manually.")
+    return git_sha(bases[0])
+
+
+def changed_paths(repo, before, after):
+    names = git("diff", "--no-renames", "--name-only", "-z", before, after, cwd=repo).decode()
+    return {path for path in names.split("\0") if path}
+
+
+def test_build(repo, tree):
+    """Return the mode and lines of the test build file without recording entries."""
+    mode = git("ls-tree", "--format=%(objectmode)", tree, "--", TEST_BUILD, cwd=repo)
+    lines = git("show", f"{tree}:{TEST_BUILD}", cwd=repo).split(b"\n")
+    if lines.count(b"drivers_tests = {") != 1:
+        raise SyncError(f"The recording table in {TEST_BUILD} changed. Review it manually.")
+    start = lines.index(b"drivers_tests = {")
+    end = lines.index(b"}", start)
+    table = [line for line in lines[start:end] if not RECORDING_ENTRY.fullmatch(line)]
+    return mode, lines[:start] + table + lines[end:]
+
+
+def assert_shared_files(repo, previous_base, previous, latest_base, latest):
+    """Require the reviewed MR, moved to the new base, to match the new MR.
+
+    This accepts a rebase and leaves out upstream commits that the backport does
+    not carry. Driver files and USB recordings may differ. A clean merge does not
+    show that an edit still has the same effect, so upstream changes to the C
+    files that the MR edits are refused too.
+    """
+    upstream_edits = changed_paths(repo, previous_base, latest_base) - AUTOMATIC_PATHS
+    shared_code = {path for path in changed_paths(repo, previous_base, previous) if path.endswith((".c", ".h"))}
+    if upstream_edits & shared_code:
+        raise SyncError(
+            f"Upstream changed code that the MR edits: {', '.join(sorted(upstream_edits & shared_code))}. "
+            f"Review the new head {latest}."
+        )
+    merge = subprocess.run(
+        ["git", "merge-tree", "--write-tree", f"--merge-base={previous_base}", latest_base, previous],
+        cwd=repo, stdout=subprocess.PIPE,
+    )
+    if merge.returncode:
+        raise SyncError(f"The reviewed MR does not move cleanly to {latest_base}. Review the new head {latest}.")
+    expected = git_sha(merge.stdout.decode().strip())
+    changed = {
+        path for path in changed_paths(repo, expected, latest) - AUTOMATIC_PATHS
+        if not RECORDINGS.fullmatch(path)
+    }
+    if TEST_BUILD in changed and test_build(repo, expected) == test_build(repo, latest):
+        changed.remove(TEST_BUILD)
+    if changed:
+        raise SyncError(f"MR changes up to {latest} require manual backport review: " + ", ".join(sorted(changed)))
+
+
+def assert_driver_files(repo, previous_base, previous, latest_base, latest):
+    """Refuse driver changes that affect which devices or fingerprints are accepted."""
+    if changed_paths(repo, previous_base, latest_base) & AUTOMATIC_PATHS:
+        raise SyncError("Upstream already carries part of the Elan driver. Review the backport lifecycle.")
+    for path in sorted(changed_paths(repo, previous, latest) & AUTOMATIC_PATHS):
+        if path.startswith("tests/"):
+            continue
+        diff = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--text", "-U0",
+                   previous, latest, "--", path, cwd=repo)
+        # Skip the file header, whose names also start with - and +.
+        lines = diff[diff.find(b"\n@@ ") + 1:].split(b"\n")
+        edits = [line for line in lines if line.startswith((b"-", b"+"))]
+        if any(DECISIONS.search(line) for line in edits):
+            raise SyncError(f"Device routing or match decisions changed in {path}. Review {latest} manually.")
+        if path == DRIVER_HEADER and any(line.startswith(b"-") or HEADER_DEVICES.search(line) for line in edits):
+            raise SyncError(f"Existing definitions changed in {path}. Review {latest} manually.")
 
 
 def distro_tree(work, directory):
@@ -177,29 +275,21 @@ def update_release(release, patch, manifest, directory):
         upstream = work / "upstream"
         upstream.mkdir()
         git("init", "--quiet", cwd=upstream)
-        fetch_mr(upstream, latest)
-        ancestor = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", previous, latest], cwd=upstream
-        )
-        if ancestor.returncode:
-            raise SyncError(f"MR !654 changed history since {previous}. Review the new head {latest}.")
-        paths = set(git("diff", "--no-renames", "--name-only", "-z", previous, latest, cwd=upstream)
-                    .decode().rstrip("\0").split("\0")) - {""}
-        if paths - AUTOMATIC_PATHS:
-            raise SyncError("MR changes require manual backport review: " + ", ".join(sorted(paths - AUTOMATIC_PATHS)))
-        id_changes = git(
-            "diff", "--no-ext-diff", "-G", "id_table|FpIdEntry|[.](pid|vid)|0x0[cC][0-9a-fA-F]{2}",
-            previous, latest, "--", "libfprint/drivers/elanpress.h", cwd=upstream,
-        )
-        if id_changes:
-            raise SyncError("Elan driver device table changes require manual backport review.")
+        target = fetch_mr(upstream, previous, latest)
+        previous_base = manifest.get("upstream_base") or merge_base(upstream, target, previous)
+        latest_base = merge_base(upstream, target, latest)
+        assert_shared_files(upstream, previous_base, previous, latest_base, latest)
+        assert_driver_files(upstream, previous_base, previous, latest_base, latest)
         tree = distro_tree(work, directory)
         original = commit(tree, "Distribution sources with Patch0–Patch2")
         git("apply", "--index", "-", cwd=tree, input_data=patch)
-        delta = git("diff", "--full-index", "--binary", previous, latest, cwd=upstream)
+        delta = git(
+            "diff", "--no-renames", "--full-index", "--binary", previous, latest,
+            "--", *sorted(AUTOMATIC_PATHS), cwd=upstream,
+        )
         if delta:
             # Put upstream's preimages in the downstream repository for three-way fallback.
-            git("fetch", "--no-tags", str(upstream), latest, cwd=tree)
+            git("fetch", "--no-tags", str(upstream), previous, latest, cwd=tree)
             git("apply", "--3way", "-", cwd=tree, input_data=delta)
         git("diff", "--cached", "--check", original, cwd=tree)
         new_patch = git("diff", "--cached", "--binary", original, cwd=tree)
@@ -209,6 +299,7 @@ def update_release(release, patch, manifest, directory):
             (release_tree / PATCH).write_bytes(new_patch)
             manifest.update(
                 upstream=latest,
+                upstream_base=latest_base,
                 patch_sha256=hashlib.sha256(new_patch).hexdigest(),
             )
             (release_tree / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
